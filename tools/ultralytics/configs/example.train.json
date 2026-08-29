@@ -1,0 +1,12 @@
+{
+  "task": "detect",
+  "model": "yolo11n.pt",
+  "data": "coco8.yaml",
+  "epochs": 100,
+  "imgsz": 640,
+  "batch": 16,
+  "device": 0,
+  "workers": 8,
+  "patience": 20,
+  "seed": 0
+}

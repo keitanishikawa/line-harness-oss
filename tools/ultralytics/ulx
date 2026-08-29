@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""ulx — Ultralytics を Claude Code から運転するための CLI。
+
+設計方針:
+  1. 標準ライブラリだけで動く単一ファイル。GPU マシンへ scp 1 個で持ち込める。
+  2. 出力は必ず JSON。Claude Code が結果を構造化して読めるようにするため。
+  3. 学習はバックグラウンド実行。Claude Code の Bash が数時間ブロックされるのを避ける。
+  4. ultralytics / torch は「別 venv の中」でしか import しない。ulx 自体は依存ゼロ。
+
+使い方は README.md、Claude Code 向けの運用ルールは CLAUDE.md を参照。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+VENV_DIR = ".venv-ul"
+RUNS_DIR = "runs"
+STATE_DIR = ".ulx"
+
+
+# ---------------------------------------------------------------------------
+# 別 venv の中で実行する小さなスクリプト群（ここでは文字列として持つだけ）
+# ---------------------------------------------------------------------------
+
+PROBE_SRC = r'''
+import json, sys
+out = {"python": sys.version.split()[0]}
+try:
+    import torch
+    out["torch"] = torch.__version__
+    out["cuda_version"] = getattr(torch.version, "cuda", None)
+    out["cuda_available"] = bool(torch.cuda.is_available())
+    out["gpus"] = [
+        {
+            "index": i,
+            "name": torch.cuda.get_device_name(i),
+            "total_memory_gb": round(torch.cuda.get_device_properties(i).total_memory / 1024 ** 3, 1),
+        }
+        for i in range(torch.cuda.device_count())
+    ] if out["cuda_available"] else []
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    out["mps_available"] = bool(mps and mps.is_available())
+except Exception as e:  # torch 未導入 / 壊れている
+    out["torch_error"] = repr(e)
+try:
+    import ultralytics
+    out["ultralytics"] = ultralytics.__version__
+except Exception as e:
+    out["ultralytics_error"] = repr(e)
+print(json.dumps(out, ensure_ascii=False))
+'''
+
+PREDICT_SRC = r'''
+import json, sys
+from ultralytics import YOLO
+
+cfg = json.loads(sys.argv[1])
+model = YOLO(cfg["weights"])
+images = []
+for r in model.predict(**cfg["predict"]):
+    names = r.names
+    dets = []
+    boxes = getattr(r, "boxes", None)
+    if boxes is not None:
+        for b in boxes:
+            cid = int(b.cls[0])
+            dets.append({
+                "class_id": cid,
+                "class_name": names[cid] if not isinstance(names, dict) else names.get(cid, str(cid)),
+                "confidence": round(float(b.conf[0]), 4),
+                "xyxy": [round(float(v), 2) for v in b.xyxy[0].tolist()],
+            })
+    images.append({"path": getattr(r, "path", None), "count": len(dets), "detections": dets})
+print(json.dumps({"ok": True, "images": images}, ensure_ascii=False))
+'''
+
+EXPORT_SRC = r'''
+import json, sys
+from ultralytics import YOLO
+
+cfg = json.loads(sys.argv[1])
+out = YOLO(cfg["weights"]).export(**cfg["export"])
+print(json.dumps({"ok": True, "output": str(out)}, ensure_ascii=False))
+'''
+
+
+# ---------------------------------------------------------------------------
+# 小道具
+# ---------------------------------------------------------------------------
+
+def emit(payload: dict, *, code: int = 0) -> int:
+    """JSON を 1 行で出して終了コードを返す。"""
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def parse_kv(pairs: list[str]) -> dict:
+    """`epochs=50` のような KEY=VALUE を dict にする。値は JSON として解釈を試みる。"""
+    out: dict = {}
+    for raw in pairs:
+        if "=" not in raw:
+            raise ValueError(f"KEY=VALUE の形式で指定してください: {raw!r}")
+        key, _, value = raw.partition("=")
+        key = key.strip()
+        if not key:
+            raise ValueError(f"キーが空です: {raw!r}")
+        try:
+            out[key] = json.loads(value)
+        except json.JSONDecodeError:
+            out[key] = value  # ただの文字列として扱う
+    return out
+
+
+def yolo_args(params: dict) -> list[str]:
+    """dict を ultralytics CLI の `key=value` 引数列にする。"""
+    args = []
+    for key, value in params.items():
+        if isinstance(value, bool):
+            rendered = "True" if value else "False"
+        elif isinstance(value, (list, tuple)):
+            rendered = ",".join(str(v) for v in value)
+        else:
+            rendered = str(value)
+        args.append(f"{key}={rendered}")
+    return args
+
+
+def new_run_id(prefix: str, taken: set[str]) -> str:
+    """`train-20260829-140501` 形式。衝突したら連番を足す。"""
+    base = f"{prefix}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    if base not in taken:
+        return base
+    for n in range(2, 1000):
+        candidate = f"{base}-{n}"
+        if candidate not in taken:
+            return candidate
+    raise RuntimeError("run_id を採番できませんでした")
+
+
+def read_results_csv(path: Path) -> dict:
+    """ultralytics が書く results.csv の最終行を読む。学習の進み具合はここに出る。"""
+    if not path.is_file():
+        return {}
+    try:
+        with path.open(newline="", encoding="utf-8") as fh:
+            rows = [row for row in csv.DictReader(fh) if any(v.strip() for v in row.values() if v)]
+    except (OSError, csv.Error):
+        return {}
+    if not rows:
+        return {}
+    last = {k.strip(): v.strip() for k, v in rows[-1].items() if k}
+    summary: dict = {"rows": len(rows)}
+    for key, value in last.items():
+        try:
+            summary[key] = float(value)
+        except (TypeError, ValueError):
+            summary[key] = value
+    return summary
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def strip_remote_flags(argv: list[str]) -> list[str]:
+    """`--remote` 系のオプションだけを argv から取り除く（値が他の引数と同じ文字列でも安全）。"""
+    out: list[str] = []
+    skip = False
+    for token in argv:
+        if skip:
+            skip = False
+            continue
+        if token in {"--remote", "--remote-dir"}:
+            skip = True
+            continue
+        if token.startswith("--remote=") or token.startswith("--remote-dir="):
+            continue
+        out.append(token)
+    return out
+
+
+def quote_remote_path(path: str) -> str:
+    """リモート側パスを quote する。
+
+    素直に shlex.quote すると `~/ulx` が `'~/ulx'` になり、チルダがシェルで展開されず
+    リテラルの `~` ディレクトリを掴んでしまう。先頭の `~` だけクォートの外に出す。
+    """
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        rest = path[2:]
+        return "~/" + shlex.quote(rest) if rest else "~/"
+    return shlex.quote(path)
+
+
+def build_remote_command(host: str, remote_dir: str, argv: list[str]) -> list[str]:
+    """ローカルの ulx 呼び出しを、そのまま GPU マシン側で実行する ssh コマンドに変換する。"""
+    inner = f"cd {quote_remote_path(remote_dir)} && ./ulx " + " ".join(shlex.quote(a) for a in argv)
+    return ["ssh", host, inner]
+
+
+def background_command(cmd: list[str], log: Path, exit_file: Path) -> list[str]:
+    """コマンドをログ追記 + 終了コード記録つきのシェル 1 行に包む。
+
+    `sh -c` を挟むのは、プロセスを切り離した後でも終了コードを回収したいため。
+    """
+    quoted = " ".join(shlex.quote(a) for a in cmd)
+    script = (
+        f"{quoted} >> {shlex.quote(str(log))} 2>&1; "
+        f"printf '%s' \"$?\" > {shlex.quote(str(exit_file))}"
+    )
+    return ["sh", "-c", script]
+
+
+# ---------------------------------------------------------------------------
+# ワークスペース
+# ---------------------------------------------------------------------------
+
+class Workspace:
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+
+    @property
+    def venv(self) -> Path:
+        return self.root / VENV_DIR
+
+    @property
+    def python(self) -> Path:
+        return self.venv / ("Scripts" if os.name == "nt" else "bin") / "python"
+
+    @property
+    def yolo(self) -> Path:
+        return self.venv / ("Scripts" if os.name == "nt" else "bin") / "yolo"
+
+    @property
+    def runs(self) -> Path:
+        return self.root / RUNS_DIR
+
+    @property
+    def meta_dir(self) -> Path:
+        return self.root / STATE_DIR / "runs"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.root / STATE_DIR / "logs"
+
+    def ensure_dirs(self) -> None:
+        for path in (self.runs, self.meta_dir, self.log_dir):
+            path.mkdir(parents=True, exist_ok=True)
+
+    def meta_path(self, run_id: str) -> Path:
+        return self.meta_dir / f"{run_id}.json"
+
+    def log_path(self, run_id: str) -> Path:
+        return self.log_dir / f"{run_id}.log"
+
+    def exit_path(self, run_id: str) -> Path:
+        return self.meta_dir / f"{run_id}.exitcode"
+
+    def run_ids(self) -> list[str]:
+        if not self.meta_dir.is_dir():
+            return []
+        return sorted(p.stem for p in self.meta_dir.glob("*.json"))
+
+    def load_meta(self, run_id: str) -> dict | None:
+        path = self.meta_path(run_id)
+        if not path.is_file():
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def save_meta(self, meta: dict) -> None:
+        self.meta_path(meta["run_id"]).write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def require_venv(self) -> None:
+        if not self.python.is_file():
+            raise SystemExit(
+                emit(
+                    {
+                        "ok": False,
+                        "error": "venv_missing",
+                        "hint": "先に `./ulx setup` を実行してください",
+                        "expected": str(self.python),
+                    },
+                    code=2,
+                )
+            )
+
+    def run_in_venv(self, source: str, payload: dict | None = None) -> subprocess.CompletedProcess:
+        """venv の python に一時スクリプトを渡して実行する。"""
+        self.require_venv()
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as fh:
+            fh.write(source)
+            script = fh.name
+        try:
+            cmd = [str(self.python), script]
+            if payload is not None:
+                cmd.append(json.dumps(payload, ensure_ascii=False))
+            return subprocess.run(cmd, capture_output=True, text=True, cwd=self.root)
+        finally:
+            os.unlink(script)
+
+
+# ---------------------------------------------------------------------------
+# サブコマンド
+# ---------------------------------------------------------------------------
+
+def cmd_setup(ws: Workspace, args) -> int:
+    ws.ensure_dirs()
+    uv = shutil.which("uv")
+    steps: list[dict] = []
+
+    def run(cmd: list[str]) -> bool:
+        proc = subprocess.run(cmd, cwd=ws.root, capture_output=True, text=True)
+        steps.append(
+            {
+                "cmd": cmd,
+                "returncode": proc.returncode,
+                "stdout_tail": proc.stdout[-2000:],
+                "stderr_tail": proc.stderr[-2000:],
+            }
+        )
+        return proc.returncode == 0
+
+    if not ws.python.is_file():
+        created = run([uv, "venv", VENV_DIR] if uv else [sys.executable, "-m", "venv", VENV_DIR])
+        if not created:
+            return emit({"ok": False, "stage": "venv", "steps": steps}, code=1)
+
+    if args.cpu:
+        # CPU 検証用。GPU マシンでは指定しないこと（CUDA なしの torch が入る）。
+        torch_cmd = ["torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"]
+        base = [uv, "pip", "install", "--python", str(ws.python)] if uv else [str(ws.python), "-m", "pip", "install"]
+        if not run(base + torch_cmd):
+            return emit({"ok": False, "stage": "torch", "steps": steps}, code=1)
+
+    packages = ["ultralytics"] + list(args.extra or [])
+    base = [uv, "pip", "install", "--python", str(ws.python)] if uv else [str(ws.python), "-m", "pip", "install"]
+    if not run(base + packages):
+        return emit({"ok": False, "stage": "ultralytics", "steps": steps}, code=1)
+
+    return emit({"ok": True, "venv": str(ws.venv), "installer": "uv" if uv else "pip", "steps": steps})
+
+
+def cmd_doctor(ws: Workspace, args) -> int:
+    info: dict = {
+        "ok": True,
+        "workdir": str(ws.root),
+        "venv_present": ws.python.is_file(),
+        "uv": shutil.which("uv"),
+        "nvidia_smi": shutil.which("nvidia-smi"),
+    }
+    if info["nvidia_smi"]:
+        proc = subprocess.run(
+            [info["nvidia_smi"], "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+        )
+        info["nvidia_smi_output"] = proc.stdout.strip() or proc.stderr.strip()
+
+    if not info["venv_present"]:
+        info["ok"] = False
+        info["hint"] = "`./ulx setup` で ultralytics 用の venv を作ってください"
+        return emit(info, code=2)
+
+    proc = ws.run_in_venv(PROBE_SRC)
+    if proc.returncode != 0:
+        info["ok"] = False
+        info["probe_error"] = proc.stderr[-2000:]
+        return emit(info, code=1)
+    try:
+        info["runtime"] = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (json.JSONDecodeError, IndexError):
+        info["ok"] = False
+        info["probe_raw"] = proc.stdout[-2000:]
+        return emit(info, code=1)
+
+    runtime = info["runtime"]
+    info["ok"] = "ultralytics" in runtime
+    if not runtime.get("cuda_available"):
+        info["warning"] = "CUDA が見えていません。CPU 学習は非常に遅いので GPU マシンでの実行を検討してください"
+    return emit(info, code=0 if info["ok"] else 1)
+
+
+def cmd_train(ws: Workspace, args) -> int:
+    ws.ensure_dirs()
+    ws.require_venv()
+
+    params: dict = {}
+    if args.config:
+        config_path = Path(args.config)
+        if not config_path.is_absolute():
+            config_path = ws.root / config_path
+        try:
+            params.update(json.loads(config_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as exc:
+            return emit({"ok": False, "error": "config_unreadable", "detail": repr(exc)}, code=2)
+    try:
+        params.update(parse_kv(args.set or []))
+    except ValueError as exc:
+        return emit({"ok": False, "error": "bad_override", "detail": str(exc)}, code=2)
+
+    task = str(params.pop("task", "detect"))
+    missing = [k for k in ("model", "data") if not params.get(k)]
+    if missing:
+        return emit({"ok": False, "error": "missing_params", "missing": missing}, code=2)
+
+    run_id = new_run_id("train", set(ws.run_ids()))
+    params["project"] = str(ws.runs)
+    params["name"] = run_id
+    params["exist_ok"] = False
+
+    cmd = [str(ws.yolo), task, "train"] + yolo_args(params)
+    log = ws.log_path(run_id)
+    exit_file = ws.exit_path(run_id)
+    log.write_text(f"# ulx {run_id}\n# {' '.join(shlex.quote(c) for c in cmd)}\n", encoding="utf-8")
+
+    if args.foreground:
+        proc = subprocess.run(cmd, cwd=ws.root)
+        state = "succeeded" if proc.returncode == 0 else "failed"
+        meta = {
+            "run_id": run_id,
+            "task": task,
+            "state": state,
+            "pid": None,
+            "returncode": proc.returncode,
+            "cmd": cmd,
+            "params": params,
+            "started_at": now_iso(),
+            "out_dir": str(ws.runs / run_id),
+            "log": str(log),
+        }
+        ws.save_meta(meta)
+        return emit({"ok": proc.returncode == 0, "run": meta}, code=0 if proc.returncode == 0 else 1)
+
+    # バックグラウンド起動。start_new_session でプロセスグループを分けるので、
+    # Claude Code のセッションが終わっても学習は生き残る（stop はグループごと止める）。
+    with log.open("a", encoding="utf-8") as sink:
+        proc = subprocess.Popen(
+            background_command(cmd, log, exit_file),
+            cwd=ws.root,
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    meta = {
+        "run_id": run_id,
+        "task": task,
+        "state": "running",
+        "pid": proc.pid,
+        "cmd": cmd,
+        "params": params,
+        "started_at": now_iso(),
+        "out_dir": str(ws.runs / run_id),
+        "log": str(log),
+    }
+    ws.save_meta(meta)
+    return emit(
+        {
+            "ok": True,
+            "run": meta,
+            "next": [f"./ulx status {run_id}", f"./ulx logs {run_id} --tail 40"],
+        }
+    )
+
+
+def _status_of(ws: Workspace, run_id: str) -> dict:
+    meta = ws.load_meta(run_id)
+    if meta is None:
+        return {"run_id": run_id, "state": "unknown", "error": "meta_not_found"}
+
+    exit_file = ws.exit_path(run_id)
+    if meta.get("state") == "running":
+        if exit_file.is_file():
+            raw = exit_file.read_text(encoding="utf-8").strip()
+            code = int(raw) if raw.isdigit() else 1
+            meta["returncode"] = code
+            meta["state"] = "succeeded" if code == 0 else "failed"
+            meta["finished_at"] = now_iso()
+            ws.save_meta(meta)
+        elif meta.get("pid") and not pid_alive(int(meta["pid"])):
+            # 終了コードが残っていないのにプロセスが消えている＝ kill されたとみなす
+            meta["state"] = "stopped"
+            meta["finished_at"] = now_iso()
+            ws.save_meta(meta)
+
+    out_dir = Path(meta.get("out_dir", ""))
+    progress = read_results_csv(out_dir / "results.csv")
+    best = out_dir / "weights" / "best.pt"
+    last = out_dir / "weights" / "last.pt"
+    return {
+        **meta,
+        "progress": progress,
+        "epochs_done": progress.get("rows", 0),
+        "best_weights": str(best) if best.is_file() else None,
+        "last_weights": str(last) if last.is_file() else None,
+    }
+
+
+def cmd_status(ws: Workspace, args) -> int:
+    if args.run_id:
+        status = _status_of(ws, args.run_id)
+        ok = status.get("state") in {"running", "succeeded"}
+        return emit({"ok": ok, "run": status}, code=0 if status.get("state") != "unknown" else 2)
+    runs = [_status_of(ws, rid) for rid in ws.run_ids()]
+    return emit({"ok": True, "count": len(runs), "runs": runs})
+
+
+def cmd_runs(ws: Workspace, args) -> int:
+    rows = []
+    for rid in ws.run_ids():
+        status = _status_of(ws, rid)
+        rows.append(
+            {
+                "run_id": rid,
+                "state": status.get("state"),
+                "started_at": status.get("started_at"),
+                "epochs_done": status.get("epochs_done"),
+                "best_weights": status.get("best_weights"),
+            }
+        )
+    return emit({"ok": True, "count": len(rows), "runs": rows})
+
+
+def cmd_logs(ws: Workspace, args) -> int:
+    log = ws.log_path(args.run_id)
+    if not log.is_file():
+        return emit({"ok": False, "error": "log_not_found", "path": str(log)}, code=2)
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    tail = lines[-args.tail :] if args.tail > 0 else lines
+    return emit({"ok": True, "run_id": args.run_id, "path": str(log), "lines": tail})
+
+
+def cmd_stop(ws: Workspace, args) -> int:
+    meta = ws.load_meta(args.run_id)
+    if meta is None:
+        return emit({"ok": False, "error": "meta_not_found", "run_id": args.run_id}, code=2)
+    pid = int(meta.get("pid") or 0)
+    if not pid or not pid_alive(pid):
+        return emit({"ok": True, "run_id": args.run_id, "note": "すでに動いていません"})
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError) as exc:
+        return emit({"ok": False, "error": "kill_failed", "detail": repr(exc)}, code=1)
+    for _ in range(20):  # 最大 10 秒だけ行儀よく待つ
+        if not pid_alive(pid):
+            break
+        time.sleep(0.5)
+    meta["state"] = "stopped"
+    meta["finished_at"] = now_iso()
+    ws.save_meta(meta)
+    return emit({"ok": True, "run": meta})
+
+
+def cmd_predict(ws: Workspace, args) -> int:
+    try:
+        extra = parse_kv(args.set or [])
+    except ValueError as exc:
+        return emit({"ok": False, "error": "bad_override", "detail": str(exc)}, code=2)
+    predict = {"source": args.source, "conf": args.conf, "save": args.save, "verbose": False}
+    predict.update(extra)
+    proc = ws.run_in_venv(PREDICT_SRC, {"weights": args.weights, "predict": predict})
+    if proc.returncode != 0:
+        return emit({"ok": False, "error": "predict_failed", "stderr": proc.stderr[-4000:]}, code=1)
+    print(proc.stdout.strip())
+    return 0
+
+
+def cmd_export(ws: Workspace, args) -> int:
+    try:
+        extra = parse_kv(args.set or [])
+    except ValueError as exc:
+        return emit({"ok": False, "error": "bad_override", "detail": str(exc)}, code=2)
+    export = {"format": args.format}
+    export.update(extra)
+    proc = ws.run_in_venv(EXPORT_SRC, {"weights": args.weights, "export": export})
+    if proc.returncode != 0:
+        return emit({"ok": False, "error": "export_failed", "stderr": proc.stderr[-4000:]}, code=1)
+    print(proc.stdout.strip())
+    return 0
+
+
+def cmd_remote_init(ws: Workspace, args) -> int:
+    """GPU マシンへ ulx 本体だけ送り込む。あとは --remote 付きで同じコマンドが使える。"""
+    remote_dir = quote_remote_path(args.remote_dir)
+    mkdir = subprocess.run(["ssh", args.host, f"mkdir -p {remote_dir}"], capture_output=True, text=True)
+    if mkdir.returncode != 0:
+        return emit({"ok": False, "stage": "mkdir", "stderr": mkdir.stderr[-2000:]}, code=1)
+    dest = f"{args.host}:{args.remote_dir}/ulx"
+    copy = subprocess.run(["scp", str(Path(__file__).resolve()), dest], capture_output=True, text=True)
+    if copy.returncode != 0:
+        return emit({"ok": False, "stage": "scp", "stderr": copy.stderr[-2000:]}, code=1)
+    chmod = subprocess.run(["ssh", args.host, f"chmod +x {remote_dir}/ulx"], capture_output=True, text=True)
+    if chmod.returncode != 0:
+        return emit({"ok": False, "stage": "chmod", "stderr": chmod.stderr[-2000:]}, code=1)
+    return emit(
+        {
+            "ok": True,
+            "host": args.host,
+            "remote_dir": args.remote_dir,
+            "next": [f"./ulx --remote {args.host} --remote-dir {args.remote_dir} setup"],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# エントリポイント
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ulx", description="Ultralytics を Claude Code から運転する CLI")
+    p.add_argument("--workdir", default=None, help="作業ディレクトリ（既定: ulx が置かれている場所）")
+    p.add_argument("--remote", default=None, metavar="USER@HOST", help="同じコマンドを ssh 越しに GPU マシンで実行する")
+    p.add_argument("--remote-dir", default="~/ulx", help="リモート側の作業ディレクトリ（既定: ~/ulx）")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("setup", help="ultralytics 用 venv を作る")
+    s.add_argument("--cpu", action="store_true", help="CPU 版 torch を入れる（動作確認用）")
+    s.add_argument("--extra", nargs="*", help="追加で入れる pip パッケージ")
+    s.set_defaults(func=cmd_setup)
+
+    s = sub.add_parser("doctor", help="GPU / CUDA / ultralytics の状態を JSON で出す")
+    s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("train", help="学習をバックグラウンドで開始する")
+    s.add_argument("--config", help="学習設定の JSON ファイル")
+    s.add_argument("--set", nargs="*", metavar="KEY=VALUE", help="設定の上書き（例: epochs=50 batch=32）")
+    s.add_argument("--foreground", action="store_true", help="バックグラウンドにせず最後まで待つ")
+    s.set_defaults(func=cmd_train)
+
+    s = sub.add_parser("status", help="学習の進捗を見る")
+    s.add_argument("run_id", nargs="?")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("runs", help="これまでの学習を一覧する")
+    s.set_defaults(func=cmd_runs)
+
+    s = sub.add_parser("logs", help="学習ログの末尾を見る")
+    s.add_argument("run_id")
+    s.add_argument("--tail", type=int, default=40)
+    s.set_defaults(func=cmd_logs)
+
+    s = sub.add_parser("stop", help="学習を止める")
+    s.add_argument("run_id")
+    s.set_defaults(func=cmd_stop)
+
+    s = sub.add_parser("predict", help="推論して検出結果を JSON で返す")
+    s.add_argument("--weights", required=True)
+    s.add_argument("--source", required=True, help="画像 / 動画 / ディレクトリ / URL")
+    s.add_argument("--conf", type=float, default=0.25)
+    s.add_argument("--save", action="store_true", help="描画済み画像も保存する")
+    s.add_argument("--set", nargs="*", metavar="KEY=VALUE")
+    s.set_defaults(func=cmd_predict)
+
+    s = sub.add_parser("export", help="学習済みモデルを ONNX などに変換する")
+    s.add_argument("--weights", required=True)
+    s.add_argument("--format", default="onnx")
+    s.add_argument("--set", nargs="*", metavar="KEY=VALUE")
+    s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser("remote-init", help="GPU マシンに ulx 本体を送り込む")
+    s.add_argument("host", metavar="USER@HOST")
+    s.set_defaults(func=cmd_remote_init)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.remote and args.command != "remote-init":
+        cmd = build_remote_command(args.remote, args.remote_dir, strip_remote_flags(argv))
+        return subprocess.run(cmd).returncode
+
+    root = Path(args.workdir) if args.workdir else Path(__file__).resolve().parent
+    ws = Workspace(root)
+    try:
+        return args.func(ws, args)
+    except SystemExit as exc:  # require_venv からの離脱
+        return int(exc.code or 0)
+    except KeyboardInterrupt:
+        return emit({"ok": False, "error": "interrupted"}, code=130)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
