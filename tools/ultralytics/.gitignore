@@ -1,0 +1,11 @@
+# ultralytics 用の隔離 venv
+.venv-ul/
+# 学習成果物・ジョブ状態（サイズが大きい / 環境依存）
+runs/
+.ulx/
+# ultralytics が作業ディレクトリに落とす事前学習済み重み
+*.pt
+*.onnx
+*.engine
+datasets/
+__pycache__/
